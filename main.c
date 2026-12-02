@@ -1085,14 +1085,17 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer user_data) 
 
     switch (ev->keyval) {
         case GDK_KEY_space:
+        case GDK_KEY_k:
         case GDK_KEY_p:
             toggle_pause(app);
             show_overlay_temporarily(app);
             return TRUE;
+        case GDK_KEY_j:
         case GDK_KEY_Left:
             seek_relative(app, -app->cfg.seek_step);
             show_overlay_temporarily(app);
             return TRUE;
+        case GDK_KEY_l:
         case GDK_KEY_Right:
             seek_relative(app, app->cfg.seek_step);
             show_overlay_temporarily(app);
