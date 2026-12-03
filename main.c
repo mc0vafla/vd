@@ -540,6 +540,14 @@ static gboolean ui_sync_callback(gpointer user_data) {
 
     if (app->btn_play) {
         gtk_button_set_label(GTK_BUTTON(app->btn_play), paused ? "Play" : "Pause");
+        GtkStyleContext *ctx = gtk_widget_get_style_context(app->btn_play);
+        if (paused) {
+            gtk_style_context_add_class(ctx, "vd-paused");
+        } else {
+            gtk_style_context_remove_class(ctx, "vd-paused");
+        }
+        gtk_widget_set_tooltip_text(app->btn_play,
+            paused ? "Paused (click to play)" : "Playing (click to pause)");
     }
 
     if (!dragging) {
@@ -663,6 +671,13 @@ static void toggle_pause(PlayerApp *app) {
     if (!app->mpv) return;
     const char *cmd[] = {"cycle", "pause", NULL};
     mpv_command_async(app->mpv, 0, cmd);
+}
+
+static void on_btn_play_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    PlayerApp *app = user_data;
+    toggle_pause(app);
+    show_overlay_temporarily(app);
 }
 
 static void seek_relative(PlayerApp *app, double delta) {
@@ -1152,6 +1167,23 @@ static void apply_overlay_css(void) {
         "}"
         ".vd-hud-panel label {"
         "  color: #eeeeee;"
+        "}"
+        ".vd-play-btn {"
+        "  background-image: none;"
+        "  background-color: rgba(255, 255, 255, 0.12);"
+        "  color: #eeeeee;"
+        "  border: 1px solid rgba(255, 255, 255, 0.2);"
+        "  border-radius: 6px;"
+        "  padding: 2px 10px;"
+        "  font-weight: 600;"
+        "}"
+        ".vd-play-btn:hover {"
+        "  background-color: rgba(255, 255, 255, 0.22);"
+        "}"
+        ".vd-play-btn.vd-paused {"
+        "  background-color: rgba(255, 190, 60, 0.28);"
+        "  border-color: rgba(255, 190, 60, 0.65);"
+        "  color: #ffe8a3;"
         "}";
     gtk_css_provider_load_from_data(provider, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
@@ -1237,8 +1269,21 @@ static void build_ui(PlayerApp *app) {
     app->seek_changed_id = g_signal_connect(app->scale_seek, "value-changed", G_CALLBACK(on_seek_value_changed), app);
     gtk_box_pack_start(GTK_BOX(app->bottom_box), app->scale_seek, FALSE, FALSE, 0);
 
-    GtkWidget *time_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *time_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(app->bottom_box), time_row, FALSE, FALSE, 0);
+
+    bool init_paused = app->cfg.pause_on_start;
+    app->btn_play = gtk_button_new_with_label(init_paused ? "Play" : "Pause");
+    gtk_widget_set_can_focus(app->btn_play, FALSE);
+    gtk_widget_set_size_request(app->btn_play, 68, -1);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->btn_play), "vd-play-btn");
+    if (init_paused) {
+        gtk_style_context_add_class(gtk_widget_get_style_context(app->btn_play), "vd-paused");
+    }
+    gtk_widget_set_tooltip_text(app->btn_play,
+        init_paused ? "Paused (click to play)" : "Playing (click to pause)");
+    g_signal_connect(app->btn_play, "clicked", G_CALLBACK(on_btn_play_clicked), app);
+    gtk_box_pack_start(GTK_BOX(time_row), app->btn_play, FALSE, FALSE, 0);
 
     app->lbl_pos = gtk_label_new("00:00");
     gtk_box_pack_start(GTK_BOX(time_row), app->lbl_pos, FALSE, FALSE, 0);
