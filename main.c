@@ -48,7 +48,6 @@ typedef struct {
     GtkWidget *top_bar;
     GtkWidget *bottom_box;
     GtkWidget *btn_play;
-    GtkWidget *btn_open;
     GtkWidget *scale_seek;
     GtkWidget *scale_vol;
     GtkWidget *lbl_pos;
@@ -74,7 +73,6 @@ typedef struct {
     GLuint gl_tex;
     int gl_w;
     int gl_h;
-    uint8_t *gl_read_buf;
 
     cairo_surface_t *frame_surf;
     uint8_t *frame_buf;
@@ -87,8 +85,8 @@ typedef struct {
     pthread_mutex_t frame_mtx;
 
     gint running;
-    gint mpv_ready;
     gint render_pending;
+    gint ui_sync_pending;
 
     double duration;
     double position;
@@ -96,6 +94,13 @@ typedef struct {
     bool paused;
     bool seeking_drag;
     guint idle_source_id;
+
+    int last_ui_paused;
+    long last_ui_pos_sec;
+    long last_ui_dur_sec;
+    int last_ui_vol_int;
+    double last_ui_dur;
+    bool last_ui_seek_sensitive;
 } PlayerApp;
 
 typedef struct {
@@ -132,15 +137,15 @@ static void config_defaults(AppConfig *cfg) {
     cfg->volume = 65.0;
     cfg->seek_step = 5.0;
     cfg->volume_step = 5.0;
-    snprintf(cfg->vo, sizeof(cfg->vo), "gpu");
-    snprintf(cfg->hwdec, sizeof(cfg->hwdec), "auto-safe");
+    memcpy(cfg->vo, "gpu", 4);
+    memcpy(cfg->hwdec, "auto-safe", 10);
     cfg->pause_on_start = false;
 }
 
 static void write_default_ini(const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f,
+    fputs(
         "[window]\n"
         "width = 1024\n"
         "height = 600\n\n"
@@ -150,7 +155,8 @@ static void write_default_ini(const char *path) {
         "volume_step = 5\n"
         "vo = gpu\n"
         "hwdec = auto-safe\n"
-        "pause_on_start = false\n"
+        "pause_on_start = false\n",
+        f
     );
     fclose(f);
 }
@@ -163,8 +169,7 @@ static char *resolve_config_path(const char *explicit_path) {
     if (xdg && *xdg) {
         return g_build_filename(xdg, "vd", "vd.ini", NULL);
     }
-    const char *home = g_get_home_dir();
-    return g_build_filename(home, ".config", "vd", "vd.ini", NULL);
+    return g_build_filename(g_get_home_dir(), ".config", "vd", "vd.ini", NULL);
 }
 
 static void load_config(PlayerApp *app, const char *explicit_path) {
@@ -222,9 +227,8 @@ static void load_config(PlayerApp *app, const char *explicit_path) {
     g_free(path);
 }
 
-static void format_time(double sec, char *buf, size_t n) {
-    if (!isfinite(sec) || sec < 0.0) sec = 0.0;
-    long total = (long)llround(sec);
+static inline void format_time_sec(long total, char *buf, size_t n) {
+    if (total < 0) total = 0;
     long h = total / 3600;
     long m = (total % 3600) / 60;
     long s = total % 60;
@@ -233,6 +237,11 @@ static void format_time(double sec, char *buf, size_t n) {
     } else {
         snprintf(buf, n, "%02ld:%02ld", m, s);
     }
+}
+
+static inline long sec_to_long(double sec) {
+    if (!isfinite(sec) || sec < 0.0) return 0;
+    return (long)llround(sec);
 }
 
 static void set_overlay_opacity(PlayerApp *app, double alpha) {
@@ -315,9 +324,15 @@ static bool ensure_frame_buffer_locked(PlayerApp *app, int w, int h) {
     return true;
 }
 
+static inline void ensure_egl_current(PlayerApp *app) {
+    if (eglGetCurrentContext() != app->egl_ctx) {
+        eglMakeCurrent(app->egl_dpy, app->egl_pbuf, app->egl_pbuf, app->egl_ctx);
+    }
+}
+
 static void destroy_gl_fbo_locked(PlayerApp *app) {
     if (app->egl_dpy != EGL_NO_DISPLAY && app->egl_ctx != EGL_NO_CONTEXT) {
-        eglMakeCurrent(app->egl_dpy, app->egl_pbuf, app->egl_pbuf, app->egl_ctx);
+        ensure_egl_current(app);
         if (app->gl_fbo) {
             glDeleteFramebuffers(1, &app->gl_fbo);
             app->gl_fbo = 0;
@@ -327,8 +342,6 @@ static void destroy_gl_fbo_locked(PlayerApp *app) {
             app->gl_tex = 0;
         }
     }
-    free(app->gl_read_buf);
-    app->gl_read_buf = NULL;
     app->gl_w = 0;
     app->gl_h = 0;
 }
@@ -340,8 +353,7 @@ static bool ensure_gl_fbo_locked(PlayerApp *app, int w, int h) {
     }
 
     destroy_gl_fbo_locked(app);
-
-    eglMakeCurrent(app->egl_dpy, app->egl_pbuf, app->egl_pbuf, app->egl_ctx);
+    ensure_egl_current(app);
 
     GLuint tex = 0, fbo = 0;
     glGenTextures(1, &tex);
@@ -366,28 +378,25 @@ static bool ensure_gl_fbo_locked(PlayerApp *app, int w, int h) {
         return false;
     }
 
-    size_t row_bytes = (size_t)w * 4;
-    uint8_t *rbuf = malloc(row_bytes * (size_t)h);
-    if (!rbuf) {
-        glDeleteFramebuffers(1, &fbo);
-        glDeleteTextures(1, &tex);
-        return false;
-    }
-
     app->gl_tex = tex;
     app->gl_fbo = fbo;
     app->gl_w = w;
     app->gl_h = h;
-    app->gl_read_buf = rbuf;
     return true;
 }
 
-static void compute_target_size(int area_w, int area_h, int scale, int *out_w, int *out_h) {
+static inline void compute_target_size(int area_w, int area_h, int scale, int *out_w, int *out_h) {
     int pw = area_w * scale;
     int ph = area_h * scale;
     if (pw <= 0 || ph <= 0) {
         *out_w = 0;
         *out_h = 0;
+        return;
+    }
+
+    if (pw <= MAX_SW_W && ph <= MAX_SW_H) {
+        *out_w = pw;
+        *out_h = ph;
         return;
     }
 
@@ -425,7 +434,7 @@ static gboolean render_idle(gpointer user_data) {
     if (app->use_gl) {
         pthread_mutex_lock(&app->frame_mtx);
         if (ensure_gl_fbo_locked(app, pw, ph) && ensure_frame_buffer_locked(app, pw, ph)) {
-            eglMakeCurrent(app->egl_dpy, app->egl_pbuf, app->egl_pbuf, app->egl_ctx);
+            ensure_egl_current(app);
             mpv_opengl_fbo fbo_param = {
                 .fbo = (int)app->gl_fbo,
                 .w = pw,
@@ -442,16 +451,14 @@ static gboolean render_idle(gpointer user_data) {
 
             glBindFramebuffer(GL_READ_FRAMEBUFFER, app->gl_fbo);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            glReadPixels(0, 0, pw, ph, GL_BGRA, GL_UNSIGNED_BYTE, app->gl_read_buf);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-
-            for (int y = 0; y < ph; y++) {
-                memcpy(
-                    app->frame_buf + (size_t)y * (size_t)app->frame_stride,
-                    app->gl_read_buf + (size_t)y * (size_t)pw * 4,
-                    (size_t)pw * 4
-                );
+            if (app->frame_stride != pw * 4) {
+                glPixelStorei(GL_PACK_ROW_LENGTH, app->frame_stride / 4);
             }
+            glReadPixels(0, 0, pw, ph, GL_BGRA, GL_UNSIGNED_BYTE, app->frame_buf);
+            if (app->frame_stride != pw * 4) {
+                glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             cairo_surface_mark_dirty(app->frame_surf);
         }
         pthread_mutex_unlock(&app->frame_mtx);
@@ -500,14 +507,19 @@ static gboolean on_video_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data
 
     pthread_mutex_lock(&app->frame_mtx);
     if (app->frame_surf && app->frame_w > 0 && app->frame_h > 0) {
-        double sx = (double)w / (double)app->frame_w;
-        double sy = (double)h / (double)app->frame_h;
-
         cairo_save(cr);
         cairo_translate(cr, 0.0, (double)h);
-        cairo_scale(cr, sx, -sy);
-        cairo_set_source_surface(cr, app->frame_surf, 0.0, 0.0);
-        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        if (w == app->frame_w && h == app->frame_h) {
+            cairo_scale(cr, 1.0, -1.0);
+            cairo_set_source_surface(cr, app->frame_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+        } else {
+            double sx = (double)w / (double)app->frame_w;
+            double sy = (double)h / (double)app->frame_h;
+            cairo_scale(cr, sx, -sy);
+            cairo_set_source_surface(cr, app->frame_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        }
         cairo_paint(cr);
         cairo_restore(cr);
     }
@@ -519,14 +531,17 @@ static gboolean on_video_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data
 static void on_video_size_allocate(GtkWidget *widget, GtkAllocation *alloc, gpointer user_data) {
     (void)widget;
     (void)alloc;
-    PlayerApp *app = user_data;
-    schedule_render(app);
+    schedule_render(user_data);
 }
 
 static gboolean ui_sync_callback(gpointer user_data) {
     PlayerApp *app = user_data;
+    g_atomic_int_set(&app->ui_sync_pending, 0);
+
     if (!g_atomic_int_get(&app->running)) {
+        pthread_mutex_lock(&app->state_mtx);
         app->idle_source_id = 0;
+        pthread_mutex_unlock(&app->state_mtx);
         return G_SOURCE_REMOVE;
     }
 
@@ -536,9 +551,12 @@ static gboolean ui_sync_callback(gpointer user_data) {
     double vol = app->volume;
     bool paused = app->paused;
     bool dragging = app->seeking_drag;
+    app->idle_source_id = 0;
     pthread_mutex_unlock(&app->state_mtx);
 
-    if (app->btn_play) {
+    int paused_i = paused ? 1 : 0;
+    if (app->btn_play && paused_i != app->last_ui_paused) {
+        app->last_ui_paused = paused_i;
         gtk_button_set_label(GTK_BUTTON(app->btn_play), paused ? "Play" : "Pause");
         GtkStyleContext *ctx = gtk_widget_get_style_context(app->btn_play);
         if (paused) {
@@ -551,32 +569,53 @@ static gboolean ui_sync_callback(gpointer user_data) {
     }
 
     if (!dragging) {
+        bool has_dur = (dur > 0.0);
         if (app->seek_changed_id > 0) {
             g_signal_handler_block(app->scale_seek, app->seek_changed_id);
         }
         GtkAdjustment *adj = gtk_range_get_adjustment(GTK_RANGE(app->scale_seek));
-        double upper = (dur > 0.0) ? dur : 100.0;
-        gtk_adjustment_configure(adj,
-            (dur > 0.0) ? pos : 0.0,
-            0.0, upper, 1.0, 10.0, 0.0);
-        gtk_widget_set_sensitive(app->scale_seek, dur > 0.0);
+        if (dur != app->last_ui_dur) {
+            app->last_ui_dur = dur;
+            double upper = has_dur ? dur : 100.0;
+            gtk_adjustment_configure(adj, has_dur ? pos : 0.0, 0.0, upper, 1.0, 10.0, 0.0);
+        } else {
+            gtk_adjustment_set_value(adj, has_dur ? pos : 0.0);
+        }
+        if (has_dur != app->last_ui_seek_sensitive) {
+            app->last_ui_seek_sensitive = has_dur;
+            gtk_widget_set_sensitive(app->scale_seek, has_dur);
+        }
         if (app->seek_changed_id > 0) {
             g_signal_handler_unblock(app->scale_seek, app->seek_changed_id);
         }
     }
 
-    char cur_str[32], dur_str[32];
-    format_time(pos, cur_str, sizeof(cur_str));
-    format_time(dur, dur_str, sizeof(dur_str));
-    gtk_label_set_text(GTK_LABEL(app->lbl_pos), cur_str);
-    gtk_label_set_text(GTK_LABEL(app->lbl_dur), dur_str);
+    long pos_sec = sec_to_long(pos);
+    if (pos_sec != app->last_ui_pos_sec) {
+        app->last_ui_pos_sec = pos_sec;
+        char cur_str[32];
+        format_time_sec(pos_sec, cur_str, sizeof(cur_str));
+        gtk_label_set_text(GTK_LABEL(app->lbl_pos), cur_str);
+    }
+
+    long dur_sec = sec_to_long(dur);
+    if (dur_sec != app->last_ui_dur_sec) {
+        app->last_ui_dur_sec = dur_sec;
+        char dur_str[32];
+        format_time_sec(dur_sec, dur_str, sizeof(dur_str));
+        gtk_label_set_text(GTK_LABEL(app->lbl_dur), dur_str);
+    }
 
     if (vol < 0.0) vol = 0.0;
     if (vol > 100.0) vol = 100.0;
+    int vol_i = (int)llround(vol);
 
-    char vol_buf[32];
-    snprintf(vol_buf, sizeof(vol_buf), "%.0f%%", vol);
-    gtk_label_set_text(GTK_LABEL(app->lbl_vol), vol_buf);
+    if (vol_i != app->last_ui_vol_int) {
+        app->last_ui_vol_int = vol_i;
+        char vol_buf[16];
+        snprintf(vol_buf, sizeof(vol_buf), "%d%%", vol_i);
+        gtk_label_set_text(GTK_LABEL(app->lbl_vol), vol_buf);
+    }
 
     double cur_vol = gtk_range_get_value(GTK_RANGE(app->scale_vol));
     if (fabs(cur_vol - vol) > 0.05) {
@@ -589,14 +628,16 @@ static gboolean ui_sync_callback(gpointer user_data) {
         }
     }
 
-    app->idle_source_id = 0;
     return G_SOURCE_REMOVE;
 }
 
 static void schedule_ui_sync(PlayerApp *app) {
     if (!g_atomic_int_get(&app->running)) return;
-    if (app->idle_source_id == 0) {
-        app->idle_source_id = g_idle_add(ui_sync_callback, app);
+    if (g_atomic_int_compare_and_exchange(&app->ui_sync_pending, 0, 1)) {
+        guint id = g_idle_add(ui_sync_callback, app);
+        pthread_mutex_lock(&app->state_mtx);
+        app->idle_source_id = id;
+        pthread_mutex_unlock(&app->state_mtx);
     }
 }
 
@@ -605,40 +646,42 @@ static void *mpv_event_thread(void *arg) {
 
     while (g_atomic_int_get(&app->running)) {
         mpv_event *ev = mpv_wait_event(app->mpv, 0.25);
-        if (!ev) continue;
-        if (ev->event_id == MPV_EVENT_NONE) continue;
+        if (!ev || ev->event_id == MPV_EVENT_NONE) continue;
 
         bool ui_dirty = false;
         bool redraw = false;
 
-        pthread_mutex_lock(&app->state_mtx);
         if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             mpv_event_property *prop = ev->data;
-            if (strcmp(prop->name, "time-pos") == 0) {
-                if (prop->format == MPV_FORMAT_DOUBLE) {
-                    app->position = *(double *)prop->data;
-                } else if (prop->format == MPV_FORMAT_NONE) {
-                    app->position = 0.0;
-                }
+            const char *name = prop->name;
+            if (strcmp(name, "time-pos") == 0) {
+                double val = (prop->format == MPV_FORMAT_DOUBLE) ? *(double *)prop->data : 0.0;
+                pthread_mutex_lock(&app->state_mtx);
+                app->position = val;
+                pthread_mutex_unlock(&app->state_mtx);
                 ui_dirty = true;
-            } else if (strcmp(prop->name, "duration") == 0) {
-                if (prop->format == MPV_FORMAT_DOUBLE) {
-                    app->duration = *(double *)prop->data;
-                } else if (prop->format == MPV_FORMAT_NONE) {
-                    app->duration = 0.0;
-                }
+            } else if (strcmp(name, "duration") == 0) {
+                double val = (prop->format == MPV_FORMAT_DOUBLE) ? *(double *)prop->data : 0.0;
+                pthread_mutex_lock(&app->state_mtx);
+                app->duration = val;
+                pthread_mutex_unlock(&app->state_mtx);
                 ui_dirty = true;
-            } else if (strcmp(prop->name, "pause") == 0) {
+            } else if (strcmp(name, "pause") == 0) {
                 if (prop->format == MPV_FORMAT_FLAG) {
-                    app->paused = (*(int *)prop->data) != 0;
+                    bool val = (*(int *)prop->data) != 0;
+                    pthread_mutex_lock(&app->state_mtx);
+                    app->paused = val;
+                    pthread_mutex_unlock(&app->state_mtx);
                     ui_dirty = true;
                 }
-            } else if (strcmp(prop->name, "volume") == 0) {
+            } else if (strcmp(name, "volume") == 0) {
                 if (prop->format == MPV_FORMAT_DOUBLE) {
                     double v = *(double *)prop->data;
                     if (v < 0.0) v = 0.0;
                     if (v > 100.0) v = 100.0;
+                    pthread_mutex_lock(&app->state_mtx);
                     app->volume = v;
+                    pthread_mutex_unlock(&app->state_mtx);
                     ui_dirty = true;
                 }
             }
@@ -648,14 +691,9 @@ static void *mpv_event_thread(void *arg) {
         } else if (ev->event_id == MPV_EVENT_END_FILE) {
             ui_dirty = true;
         }
-        pthread_mutex_unlock(&app->state_mtx);
 
-        if (redraw) {
-            schedule_render(app);
-        }
-        if (ui_dirty) {
-            schedule_ui_sync(app);
-        }
+        if (redraw) schedule_render(app);
+        if (ui_dirty) schedule_ui_sync(app);
     }
 
     return NULL;
@@ -747,16 +785,18 @@ static void add_track_choice_item(GtkWidget *menu, PlayerApp *app, const char *l
 }
 
 static void populate_tracks_for_type(GtkWidget *menu, PlayerApp *app, mpv_node *list_node,
-                                   const char *section_title, const char *track_type,
-                                   const char *prop_name, bool allow_off, bool always_show_section) {
+                                     const char *section_title, const char *track_type,
+                                     const char *prop_name, bool allow_off,
+                                     bool always_show_section, bool *has_items) {
     int count = 0;
     bool any_selected = false;
 
     if (always_show_section) {
-        if (g_list_length(gtk_container_get_children(GTK_CONTAINER(menu))) > 0) {
+        if (*has_items) {
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
         }
         add_section_header(menu, section_title);
+        *has_items = true;
     }
 
     if (list_node && list_node->format == MPV_FORMAT_NODE_ARRAY) {
@@ -794,10 +834,11 @@ static void populate_tracks_for_type(GtkWidget *menu, PlayerApp *app, mpv_node *
             if (!type || strcmp(type, track_type) != 0 || id < 0) continue;
 
             if (!always_show_section && count == 0) {
-                if (g_list_length(gtk_container_get_children(GTK_CONTAINER(menu))) > 0) {
+                if (*has_items) {
                     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
                 }
                 add_section_header(menu, section_title);
+                *has_items = true;
             }
 
             count++;
@@ -835,14 +876,15 @@ static void open_track_menu(PlayerApp *app) {
     int err = mpv_get_property(app->mpv, "track-list", MPV_FORMAT_NODE, &tracks_node);
 
     GtkWidget *menu = gtk_menu_new();
+    bool has_items = false;
 
     if (err >= 0) {
-        populate_tracks_for_type(menu, app, &tracks_node, "Audio", "audio", "aid", true, false);
-        populate_tracks_for_type(menu, app, &tracks_node, "Subtitles", "sub", "sid", true, true);
-        populate_tracks_for_type(menu, app, &tracks_node, "Video", "video", "vid", false, false);
+        populate_tracks_for_type(menu, app, &tracks_node, "Audio", "audio", "aid", true, false, &has_items);
+        populate_tracks_for_type(menu, app, &tracks_node, "Subtitles", "sub", "sid", true, true, &has_items);
+        populate_tracks_for_type(menu, app, &tracks_node, "Video", "video", "vid", false, false, &has_items);
         mpv_free_node_contents(&tracks_node);
     } else {
-        populate_tracks_for_type(menu, app, NULL, "Subtitles", "sub", "sid", true, true);
+        populate_tracks_for_type(menu, app, NULL, "Subtitles", "sub", "sid", true, true, &has_items);
     }
 
     gtk_widget_show_all(menu);
@@ -916,14 +958,18 @@ static void on_seek_value_changed(GtkRange *range, gpointer user_data) {
     PlayerApp *app = user_data;
     double val = gtk_range_get_value(range);
 
-    char cur_str[32];
     pthread_mutex_lock(&app->state_mtx);
     double dur = app->duration;
     bool dragging = app->seeking_drag;
     pthread_mutex_unlock(&app->state_mtx);
 
-    format_time(val, cur_str, sizeof(cur_str));
-    gtk_label_set_text(GTK_LABEL(app->lbl_pos), cur_str);
+    long val_sec = sec_to_long(val);
+    if (val_sec != app->last_ui_pos_sec) {
+        app->last_ui_pos_sec = val_sec;
+        char cur_str[32];
+        format_time_sec(val_sec, cur_str, sizeof(cur_str));
+        gtk_label_set_text(GTK_LABEL(app->lbl_pos), cur_str);
+    }
 
     if (!dragging && dur > 0.0) {
         char buf[64];
@@ -1023,18 +1069,13 @@ static gboolean on_seek_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer user_d
 }
 
 static gboolean handle_wheel_volume(PlayerApp *app, GdkEventScroll *ev) {
-    if (is_pointer_over_seek(app)) {
-        int dir = extract_wheel_notches(app, ev);
-        if (dir != 0) {
-            seek_relative(app, WHEEL_SEEK_STEP * (double)dir);
-            show_overlay_temporarily(app);
-        }
-        return TRUE;
-    }
-
     int dir = extract_wheel_notches(app, ev);
     if (dir != 0) {
-        adjust_volume(app, WHEEL_VOL_STEP * (double)dir);
+        if (is_pointer_over_seek(app)) {
+            seek_relative(app, WHEEL_SEEK_STEP * (double)dir);
+        } else {
+            adjust_volume(app, WHEEL_VOL_STEP * (double)dir);
+        }
         show_overlay_temporarily(app);
     }
     return TRUE;
@@ -1062,24 +1103,26 @@ static void on_vol_value_changed(GtkRange *range, gpointer user_data) {
     pthread_mutex_unlock(&app->state_mtx);
 
     mpv_set_property_async(app->mpv, 0, "volume", MPV_FORMAT_DOUBLE, &vol);
-    char vol_buf[32];
-    snprintf(vol_buf, sizeof(vol_buf), "%.0f%%", vol);
-    gtk_label_set_text(GTK_LABEL(app->lbl_vol), vol_buf);
+    int vol_i = (int)llround(vol);
+    if (vol_i != app->last_ui_vol_int) {
+        app->last_ui_vol_int = vol_i;
+        char vol_buf[16];
+        snprintf(vol_buf, sizeof(vol_buf), "%d%%", vol_i);
+        gtk_label_set_text(GTK_LABEL(app->lbl_vol), vol_buf);
+    }
     show_overlay_temporarily(app);
 }
 
 static gboolean on_motion_notify(GtkWidget *w, GdkEventMotion *ev, gpointer user_data) {
     (void)w;
     (void)ev;
-    PlayerApp *app = user_data;
-    show_overlay_temporarily(app);
+    show_overlay_temporarily(user_data);
     return FALSE;
 }
 
 static gboolean on_window_button_press(GtkWidget *w, GdkEventButton *ev, gpointer user_data) {
     (void)w;
-    if (!ev) return FALSE;
-    if (ev->type == GDK_BUTTON_PRESS && ev->button == GDK_BUTTON_SECONDARY) {
+    if (ev && ev->type == GDK_BUTTON_PRESS && ev->button == GDK_BUTTON_SECONDARY) {
         PlayerApp *app = user_data;
         toggle_pause(app);
         show_overlay_temporarily(app);
@@ -1090,8 +1133,7 @@ static gboolean on_window_button_press(GtkWidget *w, GdkEventButton *ev, gpointe
 
 static gboolean on_window_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer user_data) {
     (void)w;
-    PlayerApp *app = user_data;
-    return handle_wheel_volume(app, ev);
+    return handle_wheel_volume(user_data, ev);
 }
 
 static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer user_data) {
@@ -1197,6 +1239,13 @@ static void apply_overlay_css(void) {
 static void build_ui(PlayerApp *app) {
     apply_overlay_css();
 
+    app->last_ui_paused = -1;
+    app->last_ui_pos_sec = -1;
+    app->last_ui_dur_sec = -1;
+    app->last_ui_vol_int = -1;
+    app->last_ui_dur = -1.0;
+    app->last_ui_seek_sensitive = false;
+
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app->window), "vd");
     gtk_window_set_default_size(GTK_WINDOW(app->window), app->cfg.width, app->cfg.height);
@@ -1229,8 +1278,10 @@ static void build_ui(PlayerApp *app) {
     if (init_vol < 0.0) init_vol = 0.0;
     if (init_vol > 100.0) init_vol = 100.0;
 
-    char vol_init[32];
-    snprintf(vol_init, sizeof(vol_init), "%.0f%%", init_vol);
+    int init_vol_i = (int)llround(init_vol);
+    char vol_init[16];
+    snprintf(vol_init, sizeof(vol_init), "%d%%", init_vol_i);
+    app->last_ui_vol_int = init_vol_i;
     app->lbl_vol = gtk_label_new(vol_init);
     gtk_label_set_width_chars(GTK_LABEL(app->lbl_vol), 4);
     gtk_label_set_xalign(GTK_LABEL(app->lbl_vol), 1.0);
@@ -1273,6 +1324,7 @@ static void build_ui(PlayerApp *app) {
     gtk_box_pack_start(GTK_BOX(app->bottom_box), time_row, FALSE, FALSE, 0);
 
     bool init_paused = app->cfg.pause_on_start;
+    app->last_ui_paused = init_paused ? 1 : 0;
     app->btn_play = gtk_button_new_with_label(init_paused ? "Play" : "Pause");
     gtk_widget_set_can_focus(app->btn_play, FALSE);
     gtk_widget_set_size_request(app->btn_play, 68, -1);
@@ -1285,9 +1337,11 @@ static void build_ui(PlayerApp *app) {
     g_signal_connect(app->btn_play, "clicked", G_CALLBACK(on_btn_play_clicked), app);
     gtk_box_pack_start(GTK_BOX(time_row), app->btn_play, FALSE, FALSE, 0);
 
+    app->last_ui_pos_sec = 0;
     app->lbl_pos = gtk_label_new("00:00");
     gtk_box_pack_start(GTK_BOX(time_row), app->lbl_pos, FALSE, FALSE, 0);
 
+    app->last_ui_dur_sec = 0;
     app->lbl_dur = gtk_label_new("00:00");
     gtk_box_pack_end(GTK_BOX(time_row), app->lbl_dur, FALSE, FALSE, 0);
 
@@ -1457,7 +1511,6 @@ static bool init_mpv(PlayerApp *app) {
 
     app->volume = init_vol;
     app->paused = app->cfg.pause_on_start;
-    g_atomic_int_set(&app->mpv_ready, 1);
     return true;
 }
 
@@ -1509,14 +1562,22 @@ int main(int argc, char **argv) {
     gtk_main();
 
     g_atomic_int_set(&app.running, 0);
+    if (app.mpv) {
+        mpv_wakeup(app.mpv);
+    }
     pthread_join(app.event_thread, NULL);
 
     if (app.hide_timeout_id > 0) {
         g_source_remove(app.hide_timeout_id);
     }
-    if (app.idle_source_id > 0) {
-        g_source_remove(app.idle_source_id);
+    pthread_mutex_lock(&app.state_mtx);
+    guint idle_id = app.idle_source_id;
+    app.idle_source_id = 0;
+    pthread_mutex_unlock(&app.state_mtx);
+    if (idle_id > 0) {
+        g_source_remove(idle_id);
     }
+
     if (app.mpv_ctx) {
         mpv_render_context_set_update_callback(app.mpv_ctx, NULL, NULL);
         mpv_render_context_free(app.mpv_ctx);
