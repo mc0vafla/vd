@@ -590,7 +590,8 @@ static gboolean ui_sync_callback(gpointer user_data) {
         }
     }
 
-    long pos_sec = sec_to_long(pos);
+    double display_pos = dragging ? gtk_range_get_value(GTK_RANGE(app->scale_seek)) : pos;
+    long pos_sec = sec_to_long(display_pos);
     if (pos_sec != app->last_ui_pos_sec) {
         app->last_ui_pos_sec = pos_sec;
         char cur_str[32];
